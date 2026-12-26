@@ -1,37 +1,50 @@
-name: Generate bounded test media
+name: Bound TS end-of-stream fixture
 on: workflow_dispatch
 permissions: {}
 jobs:
-  synthesize:
+  chart:
     if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: README.md
-          sparse-checkout-cone-mode: false
-      - name: Create silent test chart and three MPEG-TS segments only
+          ref: 15388e8c3a0ec2febdb59e4bcf891199f602504d
+      - name: Add an explicit AVC access unit boundary and end markers; prove identical source frames
         run: |
           set -euo pipefail
           if ! command -v ffmpeg >/dev/null; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends ffmpeg
           fi
-          git switch --orphan bounded-media
-          git sparse-checkout disable
-          ffmpeg -v error -nostdin -f lavfi -i 'testsrc=size=1280x720:rate=15' -f lavfi -i 'anullsrc=r=48000:cl=stereo' -t 66 -pix_fmt yuv420p -c:v libx264 -profile:v baseline -preset veryfast -crf 21 -g 330 -keyint_min 330 -sc_threshold 0 -c:a aac -b:a 64k -movflags +faststart chart.mp4
-          ffmpeg -v error -nostdin -i chart.mp4 -c copy -f hls -hls_time 22 -hls_list_size 0 -hls_playlist_type vod -hls_segment_filename 'part%d.ts' chart.m3u8
-          test "$(grep -c '^#EXTINF:' chart.m3u8)" = 3
-          test "$(stat -c %s chart.mp4)" -gt 524288
-          test "$(du -cb chart.mp4 part*.ts | tail -1 | cut -f1)" -lt 16777216
-          sha256sum chart.mp4 chart.m3u8 part{0,1,2}.ts > SHA256SUMS
-          stat -c '%n %s' chart.mp4 chart.m3u8 part{0,1,2}.ts
           sha256sum -c SHA256SUMS
-          ffprobe -v error -show_entries format=duration,size:stream=codec_name,width,height -of compact chart.mp4
-          git add -f -- chart.mp4 chart.m3u8 part{0,1,2}.ts SHA256SUMS
-          test "$(git ls-files | wc -l)" = 6
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'test: silent 66s synthetic chart for bounded device acceptance'
-          git push origin HEAD:refs/heads/bounded-media
+          python3 - <<'PY'
+          import pathlib
+          source=pathlib.Path('part2.ts')
+          data=source.read_bytes()
+          packets=[data[i:i+188] for i in range(0,len(data),188)]
+          assert all(len(p)==188 and p[0]==0x47 for p in packets)
+          video=[p for p in packets if ((p[1]&31)<<8 | p[2])==256 and p[3]&16]
+          assert video and any(b'\x00\x00\x01\xe0' in p for p in video)
+          # A separate, bounded AVC PES with no VCL NALs. No duplicate frames or changes to timestamps.
+          nal=bytes.fromhex('0000000109f0 000000010a80 000000010b80')
+          pes=bytes.fromhex('000001e0')+(len(nal)+3).to_bytes(2,'big')+bytes.fromhex('800000')+nal
+          stuffing=183-len(pes)
+          header=bytes([0x47,0x41,0,0x30|((video[-1][3]+1)&15),stuffing,0])
+          eos=header+bytes([255])*(stuffing-1)+pes
+          assert len(eos)==188
+          source.write_bytes(data+eos)
+          PY
+          for f in chart.mp4 chart.m3u8; do
+            ffmpeg -nostdin -v error -xerror -i "$f" -map 0:v:0 -vsync 0 -pix_fmt yuv420p -f framemd5 - | awk -F, '!/^#/ {print $NF}' > "$RUNNER_TEMP/$f.frames"
+            test "$(wc -l < "$RUNNER_TEMP/$f.frames")" -eq 990
+            sha256sum "$RUNNER_TEMP/$f.frames"
+          done
+          cmp "$RUNNER_TEMP/chart.mp4.frames" "$RUNNER_TEMP/chart.m3u8.frames"
+          stat -c '%n %s' chart.mp4 part{0,1,2}.ts
+          sha256sum chart.mp4 chart.m3u8 part{0,1,2}.ts > SHA256SUMS
+          git add -- part2.ts SHA256SUMS
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'test: delimit final AVC sample with an explicit EOS, unchanged 990 frames'
+          git push origin HEAD:refs/heads/bounded-media-eos
