@@ -1,5 +1,5 @@
-name: Android live export acceptance
-run-name: Android device acceptance ${{ inputs.source_sha }}
+name: Bounded Android export acceptance
+run-name: Small direct and segmented media ${{ inputs.source_sha }}
 on:
   workflow_dispatch:
     inputs:
@@ -10,21 +10,19 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: android-live-matrix
+  group: android-bounded
   cancel-in-progress: false
 jobs:
   export:
     if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
-    timeout-minutes: 195
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         api: [34, 30]
-        round: [1, 2, 3]
     env:
       API_LEVEL: ${{ matrix.api }}
-      ROUND_ID: ${{ matrix.round }}
       SOURCE_SHA: ${{ inputs.source_sha }}
     steps:
       - name: Validate run
@@ -32,7 +30,7 @@ jobs:
           HOST_MODE: ${{ runner.environment }}
         run: |
           set -euo pipefail
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$SOURCE_SHA" = '16fbfde65a4c550dcffdff9f6b1837003bba76a7'
           test "$HOST_MODE" = github-hosted
           echo 'HOST_MODE=github-hosted' >> "$GITHUB_ENV"
           test -c /dev/kvm
@@ -78,10 +76,16 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/isolated-app"
-          bash gradlew --no-daemon --console=plain :app:assembleDebug :app:testDebugUnitTest > "$RUNNER_TEMP/gradle.log" 2>&1 || {
+          for attempt in 1 2 3; do
+            if bash gradlew --no-daemon --console=plain :app:assembleDebug :app:testDebugUnitTest > "$RUNNER_TEMP/gradle.log" 2>&1; then break; fi
+            if [[ "$attempt" -lt 3 ]] && grep -Eq 'Could not resolve|Could not GET|Read timed out|Could not download|Connection reset' "$RUNNER_TEMP/gradle.log"; then
+              echo 'Dependency fetch failed, retrying on same runner'
+              sleep $((attempt*15))
+              continue
+            fi
             grep -Eo 'Execution failed for task [^ ]+|[A-Za-z]+\.java:[0-9]+: error: [a-zA-Z ]+|[0-9]+ tests completed, [0-9]+ failed|Could not resolve [a-zA-Z0-9.:_-]+' "$RUNNER_TEMP/gradle.log" | head -15 || true
             exit 1
-          }
+          done
           apk=app/build/outputs/apk/debug/app-debug.apk
           apksigner verify "$apk"
           aapt dump badging "$apk" > "$RUNNER_TEMP/badging"
@@ -89,29 +93,32 @@ jobs:
           grep -q 'application-debuggable' "$RUNNER_TEMP/badging"
           sha256sum "$apk"
           df -h .
-      - name: Fresh emulator install, resolve, download, export and decode
+      - name: Three clean installs per path, direct and HLS, export and full decode
+        timeout-minutes: 12
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: ${{ matrix.api }}
           target: google_apis
           arch: x86_64
-          disk-size: 12G
+          disk-size: 4G
           ram-size: 3072M
           disable-animations: true
-          emulator-boot-timeout: 480
-          script: python3 -u source/ci/live/device.py
+          emulator-boot-timeout: 240
+          script: timeout 450 python3 -u source/ci/live/device.py
       - name: Check terminal state and integrity evidence
         run: |
           set -euo pipefail
-          f="evidence/round-$ROUND_ID.jsonl"
-          test "$(jq -sr '.[-1].event' "$f")" = PASS
-          test "$(jq -sr '[.[] | select(.event == "verified" and .size > 0 and .decode_samples == 3)]|length' "$f")" = 1
-          test -s "evidence/round-$ROUND_ID-logcat.txt"
+          for n in 1 2 3; do
+            f="evidence/round-$n.jsonl"
+            jq -se '.[-1].event == "PASS" and any(.[]; .event=="release_denied_unlicensed") and ([.[] | select(.event=="verified" and .size>0 and .decoded_frames==990 and .mediastore) | .mode] | sort)==["direct","hls"]' "$f"
+            grep -q FIXTURE_DIRECT "evidence/round-$n-direct-logcat.txt"
+            grep -q REMUX_BEGIN "evidence/round-$n-hls-logcat.txt"
+          done
       - name: Upload allowlisted evidence only
-        if: always()
+        if: always() && hashFiles('evidence/round-*.jsonl') != ''
         uses: actions/upload-artifact@v4
         with:
-          name: android-${{ matrix.api }}-round-${{ matrix.round }}-evidence
+          name: bounded-api-${{ matrix.api }}
           retention-days: 5
           if-no-files-found: error
           path: |
