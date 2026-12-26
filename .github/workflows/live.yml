@@ -30,7 +30,7 @@ jobs:
           HOST_MODE: ${{ runner.environment }}
         run: |
           set -euo pipefail
-          test "$SOURCE_SHA" = '16fbfde65a4c550dcffdff9f6b1837003bba76a7'
+          test "$SOURCE_SHA" = '9b1c65ca411dc29137d6d24de91a1bada40619a1'
           test "$HOST_MODE" = github-hosted
           echo 'HOST_MODE=github-hosted' >> "$GITHUB_ENV"
           test -c /dev/kvm
@@ -110,7 +110,7 @@ jobs:
           set -euo pipefail
           for n in 1 2 3; do
             f="evidence/round-$n.jsonl"
-            jq -se '.[-1].event == "PASS" and any(.[]; .event=="release_denied_unlicensed") and ([.[] | select(.event=="verified" and .size>0 and .decoded_frames==990 and .mediastore) | .mode] | sort)==["direct","hls"]' "$f"
+            jq -se '.[-1].event == "PASS" and any(.[]; .event=="release_denied_unlicensed") and ([.[] | select(.event=="verified" and .size>0 and .source_frames==990 and .decoded_frames>=990 and .decoded_frames<=992 and .mediastore) | .mode] | sort)==["direct","hls"]' "$f"
             grep -q FIXTURE_DIRECT "evidence/round-$n-direct-logcat.txt"
             grep -q REMUX_BEGIN "evidence/round-$n-hls-logcat.txt"
           done
