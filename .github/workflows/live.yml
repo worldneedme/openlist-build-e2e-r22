@@ -1,0 +1,118 @@
+name: Android live export acceptance
+run-name: Android device acceptance ${{ inputs.source_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact private acceptance commit
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: android-live
+  cancel-in-progress: false
+jobs:
+  export:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 190
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [34, 30]
+    env:
+      API_LEVEL: ${{ matrix.api }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - name: Validate run
+        env:
+          HOST_MODE: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$HOST_MODE" = github-hosted
+          echo 'HOST_MODE=github-hosted' >> "$GITHUB_ENV"
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Device tools
+        run: |
+          set -eu
+          if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
+      - uses: actions/checkout@v4
+        with:
+          repository: worldneedme/openlist-downloader
+          ref: ${{ inputs.source_sha }}
+          path: source
+          ssh-key: ${{ secrets.E2E_SOURCE_RO }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
+          repository: worldneedme/openlist-downloader
+          ref: 6d568eca35c8f56d0901a8c98a4dcc92764d49a2
+          path: baseline
+          ssh-key: ${{ secrets.E2E_SOURCE_RO }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify signed control and prepare isolated package
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          apksigner verify baseline/app-release.apk
+          python3 source/ci/live/prepare.py
+      - name: Build disposable emulator package (no signing secrets)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/isolated-app"
+          bash gradlew --no-daemon --console=plain :app:assembleDebug :app:testDebugUnitTest > "$RUNNER_TEMP/gradle.log" 2>&1 || {
+            grep -Eo 'Execution failed for task [^ ]+|[A-Za-z]+\.java:[0-9]+: error: [a-zA-Z ]+|[0-9]+ tests completed, [0-9]+ failed|Could not resolve [a-zA-Z0-9.:_-]+' "$RUNNER_TEMP/gradle.log" | head -15 || true
+            exit 1
+          }
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          apksigner verify "$apk"
+          aapt dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -Fq "package: name='com.worldneedme.openlistdownloader.liveci'" "$RUNNER_TEMP/badging"
+          grep -q 'application-debuggable' "$RUNNER_TEMP/badging"
+          sha256sum "$apk"
+          df -h .
+      - name: Install, resolve, download, export and verify three times
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          disk-size: 12G
+          ram-size: 3072M
+          disable-animations: true
+          emulator-boot-timeout: 480
+          script: python3 -u source/ci/live/device.py
+      - name: Check three terminal records
+        run: |
+          set -euo pipefail
+          for n in 1 2 3; do
+            f="evidence/round-$n.jsonl"
+            test "$(jq -sr '.[-1].event' "$f")" = PASS
+            test "$(jq -sr '[.[] | select(.event == "verified" and .size > 0 and .decode_samples == 3)]|length' "$f")" = 1
+            test -s "evidence/round-$n-logcat.txt"
+          done
+      - name: Upload allowlisted evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ matrix.api }}-evidence
+          retention-days: 5
+          if-no-files-found: error
+          path: |
+            evidence/round-*.jsonl
+            evidence/round-*-logcat.txt
