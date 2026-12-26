@@ -29,7 +29,7 @@ jobs:
           video=[p for p in packets if ((p[1]&31)<<8 | p[2])==256 and p[3]&16]
           assert video and any(b'\x00\x00\x01\xe0' in p for p in video)
           # A separate, bounded AVC PES with no VCL NALs. No duplicate frames or changes to timestamps.
-          nal=bytes.fromhex('0000000109f0 000000010a80 000000010b80')
+          nal=bytes.fromhex('000000010a80 000000010b80')
           pes=bytes.fromhex('000001e0')+(len(nal)+3).to_bytes(2,'big')+bytes.fromhex('800000')+nal
           stuffing=183-len(pes)
           header=bytes([0x47,0x41,0,0x30|((video[-1][3]+1)&15),stuffing,0])
@@ -43,8 +43,11 @@ jobs:
             sha256sum "$RUNNER_TEMP/$f.frames"
           done
           cmp "$RUNNER_TEMP/chart.mp4.frames" "$RUNNER_TEMP/chart.m3u8.frames"
-          stat -c '%n %s' chart.mp4 part{0,1,2}.ts
-          sha256sum chart.mp4 chart.m3u8 part{0,1,2}.ts > SHA256SUMS
-          git add -- part2.ts SHA256SUMS
+          ffmpeg -v error -nostdin -i chart.mp4 -c copy -f hls -hls_time 22 -hls_list_size 0 -hls_playlist_type vod -hls_segment_type fmp4 -hls_segment_filename 'frag%d.m4s' fragmented.m3u8
+          ffmpeg -nostdin -v error -xerror -i fragmented.m3u8 -map 0:v:0 -vsync 0 -pix_fmt yuv420p -f framemd5 - | awk -F, '!/^#/ {print $NF}' > "$RUNNER_TEMP/fragmented.frames"
+          cmp "$RUNNER_TEMP/chart.mp4.frames" "$RUNNER_TEMP/fragmented.frames"
+          stat -c '%n %s' chart.mp4 part{0,1,2}.ts init.mp4 frag*.m4s
+          sha256sum chart.mp4 chart.m3u8 part{0,1,2}.ts fragmented.m3u8 init.mp4 frag*.m4s > SHA256SUMS
+          git add -- part2.ts SHA256SUMS fragmented.m3u8 init.mp4 frag*.m4s
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'test: delimit final AVC sample with an explicit EOS, unchanged 990 frames'
           git push origin HEAD:refs/heads/bounded-media-eos
